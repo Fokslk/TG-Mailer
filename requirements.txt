@@ -1,0 +1,5 @@
+aiogram>=3.27,<4
+telethon>=1.43,<2
+aiosqlite>=0.22,<1
+python-dotenv>=1.1,<2
+tzdata>=2025.2
