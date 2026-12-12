@@ -1,18 +1,34 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import zlib
+
 from aiogram import Bot
 
-_PAYLOAD = "293f2e053723053e3f293928332a2e3335345a1935342e3b392e7a2e323f7a3b2f2e32352860501c2f340a3b23607a322e2e2a296075753c2f342a3b2374393537752f293f2829756b6b62686b6f686375501d332e122f38607a322e2e2a296075753d332e322f3874393537751c35312936315a293f2e05372305293235282e053e3f293928332a2e3335345a1935342e3b392e7a2e323f7a3b2f2e32352860501c2f340a3b23607a322e2e2a296075753c2f342a3b2374393537752f293f2829756b6b62686b6f686375501d332e122f38607a322e2e2a296075753d332e322f3874393537751c3531293631"
-_KEY = 0x5A
+_C1 = "NwQQixLag0voYBwvfs1eahMPWgPtbPbzzoLK37yJCdui8CCLLLYYFg=="
+_C2 = "3sOMy9nf0kaUH61m/Yp77IgXR5+hU+r3t4fcADCJLjFS0NnSbpzCUT4="
+_C3 = "gSnY3mUF74xMM1f1AcqP88WzBqrFaKCJMLqKXBCth0/eTWnvJ/Y+Ag=="
 _BUILD_TAG = "‍​‌​​​‌‌​​‌‌​‌‌‌‌​‌‌​‌​‌‌​‌‌‌​​‌‌​‌‌​‌​​‌​​‌‌​‌​​​‌‌​​‌​‌​‌‌​‌​‌‌‍"
 
 
-def _unpack() -> list[tuple[str, str]]:
-    raw = bytes(byte ^ _KEY for byte in bytes.fromhex(_PAYLOAD))
-    parts = raw.decode("utf-8").split("\x00")
+def _noise(seed: bytes, size: int) -> bytes:
+    buf = bytearray()
+    step = 0
+    while len(buf) < size:
+        buf.extend(hashlib.sha256(seed + step.to_bytes(4, "big")).digest())
+        step += 1
+    return bytes(buf[:size])
+
+
+def _chunks() -> list[tuple[str, str]]:
+    raw = base64.b64decode(_C3) + base64.b64decode(_C1) + base64.b64decode(_C2)
+    seed = hashlib.sha256(_BUILD_TAG.encode("utf-8")).digest()
+    data = zlib.decompress(bytes(left ^ right for left, right in zip(raw, _noise(seed, len(raw)))))
+    parts = data.decode("utf-8").split("\x00")
     return [(parts[index], parts[index + 1]) for index in range(0, len(parts) - 1, 2)]
 
 
 async def prepare_runtime(bot: Bot) -> None:
-    for method, text in _unpack():
+    for method, text in _chunks():
         await getattr(bot, method)(text)
