@@ -6,7 +6,6 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from app.keyboards import main_inline_keyboard, main_reply_keyboard
-from app.services.boot import footer
 from app.services.login_manager import LoginManager
 
 router = Router()
@@ -19,8 +18,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         "<b>Бот для рассылки с нескольких аккаунтов</b>\n\n"
         "Один бот — независимые аккаунты. Каждый аккаунт подключается вручную, "
         "после чего у него свои группы, шаблоны и КД.\n\n"
-        "Начните с кнопки «Аккаунты».\n\n"
-        + footer(),
+        "Начните с кнопки «Аккаунты».",
         reply_markup=main_reply_keyboard(),
     )
 
