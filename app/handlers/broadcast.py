@@ -50,8 +50,7 @@ async def broadcast_start(
         return
     ok, message = await broadcast.start(account_id)
     await callback.answer(message, show_alert=not ok)
-    if ok:
-        await _render_account(callback, db, broadcast, account_id, callback.from_user.id)
+    await _render_account(callback, db, broadcast, account_id, callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("bc:stop:"))

@@ -13,7 +13,7 @@ from telethon.tl.types import InputPeerChannel, InputPeerChat
 from app.db import Database
 from app.services.access import subscription_active
 from app.services.notify import notify_user
-from app.services.session_manager import SessionManager
+from app.services.session_manager import AccountNotAuthorized, SessionManager
 from app.services.telegram_utils import describe_telegram_error
 from app.utils.text import escape
 
@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 def _format_cooldown(low: int, high: int) -> str:
     return f"{low} сек." if low == high else f"{low}–{high} сек."
+
+
+class AccountSessionLost(RuntimeError):
+    pass
 
 
 class BroadcastService:
@@ -88,6 +92,8 @@ class BroadcastService:
 
             try:
                 client = await self.sessions.get_client(account)
+            except AccountNotAuthorized as exc:
+                return False, str(exc)
             except Exception as exc:
                 logger.warning(
                     "Не удалось получить клиент аккаунта %s: %s", account_id, exc
@@ -134,6 +140,7 @@ class BroadcastService:
         current_failed = 0
         status = "stopped"
         expired = False
+        session_lost = False
 
         await notify_user(
             self.bot,
@@ -147,6 +154,12 @@ class BroadcastService:
             while True:
                 if await self._subscription_expired(owner_id):
                     expired = True
+                    return
+                try:
+                    client = await self.sessions.get_client(account)
+                except AccountNotAuthorized:
+                    status = "error"
+                    session_lost = True
                     return
                 groups = list(await self.db.get_groups(account_id))
                 templates = list(await self.db.get_templates(account_id))
@@ -169,7 +182,22 @@ class BroadcastService:
 
                 for group in groups:
                     text = str(random.choice(templates)["text"])
-                    ok, error = await self._send_one(client, group, text, owner_id)
+                    try:
+                        ok, error = await self._send_one(
+                            client, group, text, owner_id
+                        )
+                    except AccountSessionLost:
+                        status = "error"
+                        session_lost = True
+                        if current_id is not None:
+                            with suppress(Exception):
+                                await self.db.finish_broadcast(
+                                    current_id, "error", current_sent, current_failed
+                                )
+                            current_id = None
+                        await self.sessions.disconnect(account_id)
+                        await self.db.update_account_status(account_id, "error")
+                        return
                     if ok:
                         current_sent += 1
                         total_sent += 1
@@ -239,19 +267,22 @@ class BroadcastService:
                 self._tasks.pop(account_id, None)
             if expired:
                 title = "⏹ <b>Рассылка остановлена: подписка истекла</b>"
+            elif session_lost:
+                title = "⏹ <b>Рассылка остановлена: сессия аккаунта завершена</b>"
             elif status == "stopped":
                 title = "⏹ <b>Рассылка остановлена</b>"
             else:
                 title = "⚠️ <b>Рассылка остановлена из-за ошибки</b>"
-            await notify_user(
-                self.bot,
-                owner_id,
+            summary = (
                 f"{title}\n"
                 f"Аккаунт: {name}\n"
                 f"Кругов: {rounds}\n"
                 f"Отправлено: {total_sent}\n"
-                f"Ошибок: {total_failed}",
+                f"Ошибок: {total_failed}"
             )
+            if session_lost:
+                summary += "\nУдалите аккаунт и добавьте его заново по номеру и коду."
+            await notify_user(self.bot, owner_id, summary)
 
     async def _send_one(
         self,
@@ -276,6 +307,8 @@ class BroadcastService:
                 peer = await self._peer(client, group)
                 await client.send_message(peer, text)
                 return True, None
+            except errors.UnauthorizedError as retry_exc:
+                raise AccountSessionLost from retry_exc
             except Exception as retry_exc:
                 return False, describe_telegram_error(retry_exc)
         except errors.SlowModeWaitError as exc:
@@ -284,8 +317,12 @@ class BroadcastService:
                 peer = await self._peer(client, group)
                 await client.send_message(peer, text)
                 return True, None
+            except errors.UnauthorizedError as retry_exc:
+                raise AccountSessionLost from retry_exc
             except Exception as retry_exc:
                 return False, describe_telegram_error(retry_exc)
+        except errors.UnauthorizedError as exc:
+            raise AccountSessionLost from exc
         except Exception as exc:
             return False, describe_telegram_error(exc)
 

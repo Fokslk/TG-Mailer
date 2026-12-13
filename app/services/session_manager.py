@@ -35,7 +35,27 @@ class SessionManager:
         async with self._lock(account_id):
             current = self._clients.get(account_id)
             if current is not None and current.is_connected():
-                return current
+                try:
+                    me = await current.get_me()
+                except Exception as exc:
+                    logger.warning(
+                        "Не удалось проверить сессию аккаунта %s: %s", account_id, exc
+                    )
+                    raise RuntimeError(
+                        f"Не удалось проверить сессию аккаунта: {exc}"
+                    ) from exc
+                if me is not None:
+                    return current
+                try:
+                    await current.disconnect()
+                except Exception:
+                    pass
+                self._clients.pop(account_id, None)
+                await self.db.update_account_status(account_id, "error")
+                logger.warning("Сессия аккаунта %s завершена", account_id)
+                raise AccountNotAuthorized(
+                    "Сессия аккаунта завершена. Удалите аккаунт и добавьте заново по номеру и коду."
+                )
             if current is not None:
                 try:
                     await current.disconnect()
@@ -64,7 +84,7 @@ class SessionManager:
                 await client.connect()
                 if not await client.is_user_authorized():
                     raise AccountNotAuthorized(
-                        "Аккаунт не авторизован. Удалите его и добавьте заново по номеру и коду."
+                        "Аккаунт не авторизован: сессия завершена. Удалите его и добавьте заново по номеру и коду."
                     )
                 me = await client.get_me()
                 if me is not None:
