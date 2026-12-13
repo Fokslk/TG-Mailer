@@ -46,8 +46,12 @@ def _id_from_callback(data: str) -> int:
     return int(data.rsplit(":", 1)[1])
 
 
-async def _render_accounts(event: Message | CallbackQuery, db: Database) -> None:
-    accounts = await db.get_accounts()
+async def _render_accounts(
+    event: Message | CallbackQuery,
+    db: Database,
+    owner_id: int,
+) -> None:
+    accounts = await db.get_accounts(owner_id)
     if accounts:
         text = (
             "<b>👤 Аккаунты</b>\n"
@@ -68,10 +72,15 @@ async def _render_account(
     db: Database,
     broadcast: BroadcastService,
     account_id: int,
+    owner_id: int,
 ) -> None:
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, owner_id)
     if account is None:
-        await send_or_edit(event, account_not_found_text(), accounts_keyboard(await db.get_accounts()))
+        await send_or_edit(
+            event,
+            account_not_found_text(),
+            accounts_keyboard(await db.get_accounts(owner_id)),
+        )
         return
     text = await account_card_text(db, account, broadcast)
     await send_or_edit(event, text, account_card_keyboard(account_id))
@@ -79,12 +88,12 @@ async def _render_account(
 
 @router.message(F.text == "👤 Аккаунты")
 async def accounts_from_keyboard(message: Message, db: Database) -> None:
-    await _render_accounts(message, db)
+    await _render_accounts(message, db, message.from_user.id)
 
 
 @router.callback_query(F.data == "acc:list")
 async def accounts_callback(callback: CallbackQuery, db: Database) -> None:
-    await _render_accounts(callback, db)
+    await _render_accounts(callback, db, callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("acc:view:"))
@@ -93,7 +102,13 @@ async def account_view(
     db: Database,
     broadcast: BroadcastService,
 ) -> None:
-    await _render_account(callback, db, broadcast, _id_from_callback(callback.data or ""))
+    await _render_account(
+        callback,
+        db,
+        broadcast,
+        _id_from_callback(callback.data or ""),
+        callback.from_user.id,
+    )
 
 
 @router.callback_query(F.data == "acc:add")
@@ -243,6 +258,7 @@ async def add_account_code_keypad(
     db: Database,
     sessions: SessionManager,
     broadcast: BroadcastService,
+    is_admin: bool = False,
 ) -> None:
     parts = (callback.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -290,7 +306,7 @@ async def add_account_code_keypad(
         await state.clear()
         await callback.message.answer(
             "Сессия входа истекла. Начните добавление аккаунта заново.",
-            reply_markup=main_reply_keyboard(),
+            reply_markup=main_reply_keyboard(is_admin),
         )
         return
     except PhoneCodeInvalidError:
@@ -361,7 +377,17 @@ async def add_account_code_keypad(
         await callback.message.edit_text("✅ Код принят.", reply_markup=None)
     except TelegramBadRequest:
         pass
-    await _finalize_login(callback.message, state, logins, db, sessions, broadcast, me)
+    await _finalize_login(
+        callback.message,
+        state,
+        logins,
+        db,
+        sessions,
+        broadcast,
+        me,
+        callback.from_user.id,
+        is_admin,
+    )
 
 
 @router.message(StateFilter(AddAccount.code))
@@ -385,6 +411,7 @@ async def add_account_password(
     db: Database,
     sessions: SessionManager,
     broadcast: BroadcastService,
+    is_admin: bool = False,
 ) -> None:
     password = message.text or ""
     if not password:
@@ -397,7 +424,7 @@ async def add_account_password(
         await state.clear()
         await message.answer(
             "Сессия входа истекла. Начните добавление аккаунта заново.",
-            reply_markup=main_reply_keyboard(),
+            reply_markup=main_reply_keyboard(is_admin),
         )
         return
     except PasswordHashInvalidError:
@@ -417,7 +444,17 @@ async def add_account_password(
         )
         return
 
-    await _finalize_login(message, state, logins, db, sessions, broadcast, me)
+    await _finalize_login(
+        message,
+        state,
+        logins,
+        db,
+        sessions,
+        broadcast,
+        me,
+        message.from_user.id,
+        is_admin,
+    )
 
 
 async def _finalize_login(
@@ -428,6 +465,8 @@ async def _finalize_login(
     sessions: SessionManager,
     broadcast: BroadcastService,
     me: object,
+    owner_id: int,
+    is_admin: bool,
 ) -> None:
     try:
         pending = await logins.finish(message.from_user.id)
@@ -435,7 +474,7 @@ async def _finalize_login(
         await state.clear()
         await message.answer(
             "Сессия входа истекла. Начните заново.",
-            reply_markup=main_reply_keyboard(),
+            reply_markup=main_reply_keyboard(is_admin),
         )
         return
 
@@ -446,6 +485,7 @@ async def _finalize_login(
 
     try:
         account_id = await db.add_account(
+            owner_id=owner_id,
             phone=phone,
             session_name=pending.session_name,
             tg_user_id=getattr(me, "id", None),
@@ -458,24 +498,29 @@ async def _finalize_login(
         await state.clear()
         await message.answer(
             "Не удалось сохранить аккаунт в базе. Попробуйте добавить его заново.",
-            reply_markup=main_reply_keyboard(),
+            reply_markup=main_reply_keyboard(is_admin),
         )
         return
 
     await state.clear()
     await message.answer(
         "✅ Аккаунт подключён.",
-        reply_markup=main_reply_keyboard(),
+        reply_markup=main_reply_keyboard(is_admin),
     )
-    await _render_account(message, db, broadcast, account_id)
+    await _render_account(message, db, broadcast, account_id, owner_id)
 
 
 @router.callback_query(F.data.startswith("acc:delete:"))
 async def delete_account_ask(callback: CallbackQuery, db: Database) -> None:
     account_id = _id_from_callback(callback.data or "")
-    account = await db.get_account(account_id)
+    owner_id = callback.from_user.id
+    account = await db.get_account(account_id, owner_id)
     if account is None:
-        await send_or_edit(callback, account_not_found_text(), accounts_keyboard(await db.get_accounts()))
+        await send_or_edit(
+            callback,
+            account_not_found_text(),
+            accounts_keyboard(await db.get_accounts(owner_id)),
+        )
         return
     await send_or_edit(
         callback,
@@ -493,12 +538,17 @@ async def delete_account_confirm(
     broadcast: BroadcastService,
 ) -> None:
     account_id = _id_from_callback(callback.data or "")
-    account = await db.get_account(account_id)
+    owner_id = callback.from_user.id
+    account = await db.get_account(account_id, owner_id)
     if account is None:
-        await send_or_edit(callback, account_not_found_text(), accounts_keyboard(await db.get_accounts()))
+        await send_or_edit(
+            callback,
+            account_not_found_text(),
+            accounts_keyboard(await db.get_accounts(owner_id)),
+        )
         return
 
     await broadcast.stop(account_id)
     await sessions.delete_session(account_id, str(account["session_name"]))
-    await db.delete_account(account_id)
-    await _render_accounts(callback, db)
+    await db.delete_account(account_id, owner_id)
+    await _render_accounts(callback, db, owner_id)

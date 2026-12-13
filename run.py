@@ -16,7 +16,7 @@ from app.config import load_settings
 from app.db import Database
 from app.handlers import setup_routers
 from app.logging_setup import setup_logging
-from app.middlewares import AdminMiddleware
+from app.middlewares import AccessMiddleware
 from app.services.boot import prepare_runtime
 from app.services.broadcast import BroadcastService
 from app.services.login_manager import LoginManager
@@ -33,6 +33,7 @@ async def main() -> None:
 
     db = Database(settings.db_path, default_timezone=settings.default_timezone)
     await db.connect()
+    await db.claim_orphan_accounts(settings.admin_ids[0])
 
     bot = Bot(
         token=settings.bot_token,
@@ -42,15 +43,15 @@ async def main() -> None:
 
     sessions = SessionManager(settings, db)
     logins = LoginManager(settings)
-    broadcast = BroadcastService(db, sessions, bot, settings)
+    broadcast = BroadcastService(db, sessions, bot, settings.admin_ids)
     dp["settings"] = settings
     dp["db"] = db
     dp["sessions"] = sessions
     dp["logins"] = logins
     dp["broadcast"] = broadcast
 
-    dp.message.middleware(AdminMiddleware(settings.admin_ids))
-    dp.callback_query.middleware(AdminMiddleware(settings.admin_ids))
+    dp.message.middleware(AccessMiddleware(settings.admin_ids, db))
+    dp.callback_query.middleware(AccessMiddleware(settings.admin_ids, db))
 
     setup_routers(dp)
 

@@ -37,7 +37,8 @@ async def account_card_text(
     broadcast: BroadcastService,
 ) -> str:
     account_id = int(account["id"])
-    number = await db.get_account_number(account_id) or account_id
+    owner_id = int(account["owner_id"])
+    number = await db.get_account_number(account_id, owner_id) or account_id
     groups_count = await db.count_groups(account_id)
     templates_count = await db.count_templates(account_id)
     account_settings = await db.get_account_settings(account_id)

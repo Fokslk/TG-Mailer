@@ -29,9 +29,12 @@ def _id_from_callback(data: str) -> int:
 
 
 async def _render_templates(
-    event: Message | CallbackQuery, db: Database, account_id: int
+    event: Message | CallbackQuery,
+    db: Database,
+    account_id: int,
+    owner_id: int,
 ) -> None:
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, owner_id)
     if account is None:
         await send_or_edit(event, account_not_found_text())
         return
@@ -53,7 +56,12 @@ async def _render_templates(
 
 @router.callback_query(F.data.startswith("tpl:list:"))
 async def templates_list(callback: CallbackQuery, db: Database) -> None:
-    await _render_templates(callback, db, _id_from_callback(callback.data or ""))
+    await _render_templates(
+        callback,
+        db,
+        _id_from_callback(callback.data or ""),
+        callback.from_user.id,
+    )
 
 
 @router.callback_query(F.data.startswith("tpl:add:"))
@@ -63,7 +71,7 @@ async def template_add_start(
     db: Database,
 ) -> None:
     account_id = _id_from_callback(callback.data or "")
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, callback.from_user.id)
     if account is None:
         await send_or_edit(callback, account_not_found_text())
         return
@@ -83,9 +91,14 @@ async def template_add_text(
     message: Message,
     state: FSMContext,
     db: Database,
+    is_admin: bool = False,
 ) -> None:
     data = await state.get_data()
     account_id = int(data.get("account_id", 0))
+    if await db.get_account(account_id, message.from_user.id) is None:
+        await state.clear()
+        await message.answer(account_not_found_text())
+        return
     text = (message.text or "").strip()
     if not text:
         await message.answer("Отправьте текст шаблона.", reply_markup=cancel_reply_keyboard())
@@ -99,8 +112,8 @@ async def template_add_text(
 
     await db.add_template(account_id, text)
     await state.clear()
-    await message.answer("✅ Шаблон добавлен.", reply_markup=main_reply_keyboard())
-    await _render_templates(message, db, account_id)
+    await message.answer("✅ Шаблон добавлен.", reply_markup=main_reply_keyboard(is_admin))
+    await _render_templates(message, db, account_id, message.from_user.id)
 
 
 @router.callback_query(F.data.startswith("tpl:edit:"))
@@ -111,7 +124,9 @@ async def template_edit_start(
 ) -> None:
     template_id = _id_from_callback(callback.data or "")
     template = await db.get_template(template_id)
-    if template is None:
+    if template is None or await db.get_account(
+        int(template["account_id"]), callback.from_user.id
+    ) is None:
         await send_or_edit(callback, "Шаблон не найден.")
         return
     await callback.answer()
@@ -130,10 +145,15 @@ async def template_edit_text(
     message: Message,
     state: FSMContext,
     db: Database,
+    is_admin: bool = False,
 ) -> None:
     data = await state.get_data()
     template_id = int(data.get("template_id", 0))
     account_id = int(data.get("account_id", 0))
+    if await db.get_account(account_id, message.from_user.id) is None:
+        await state.clear()
+        await message.answer(account_not_found_text())
+        return
     text = (message.text or "").strip()
     if not text:
         await message.answer("Отправьте новый текст шаблона.", reply_markup=cancel_reply_keyboard())
@@ -147,15 +167,17 @@ async def template_edit_text(
 
     await db.update_template(template_id, text)
     await state.clear()
-    await message.answer("✅ Шаблон обновлён.", reply_markup=main_reply_keyboard())
-    await _render_templates(message, db, account_id)
+    await message.answer("✅ Шаблон обновлён.", reply_markup=main_reply_keyboard(is_admin))
+    await _render_templates(message, db, account_id, message.from_user.id)
 
 
 @router.callback_query(F.data.startswith("tpl:del:"))
 async def template_delete_ask(callback: CallbackQuery, db: Database) -> None:
     template_id = _id_from_callback(callback.data or "")
     template = await db.get_template(template_id)
-    if template is None:
+    if template is None or await db.get_account(
+        int(template["account_id"]), callback.from_user.id
+    ) is None:
         await send_or_edit(callback, "Шаблон не найден.")
         return
     await send_or_edit(
@@ -169,9 +191,11 @@ async def template_delete_ask(callback: CallbackQuery, db: Database) -> None:
 async def template_delete_confirm(callback: CallbackQuery, db: Database) -> None:
     template_id = _id_from_callback(callback.data or "")
     template = await db.get_template(template_id)
-    if template is None:
+    if template is None or await db.get_account(
+        int(template["account_id"]), callback.from_user.id
+    ) is None:
         await send_or_edit(callback, "Шаблон не найден.")
         return
     account_id = int(template["account_id"])
     await db.delete_template(template_id)
-    await _render_templates(callback, db, account_id)
+    await _render_templates(callback, db, account_id, callback.from_user.id)

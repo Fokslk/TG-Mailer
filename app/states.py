@@ -25,3 +25,8 @@ class Cooldown(StatesGroup):
 
 class DefaultCooldown(StatesGroup):
     value = State()
+
+
+class AdminGrant(StatesGroup):
+    user = State()
+    days = State()

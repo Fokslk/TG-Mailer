@@ -34,9 +34,12 @@ def _format(low: int, high: int) -> str:
 
 
 async def _render_cooldown(
-    event: Message | CallbackQuery, db: Database, account_id: int
+    event: Message | CallbackQuery,
+    db: Database,
+    account_id: int,
+    owner_id: int,
 ) -> None:
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, owner_id)
     settings = await db.get_account_settings(account_id)
     if account is None or settings is None:
         await send_or_edit(event, account_not_found_text())
@@ -56,7 +59,12 @@ async def _render_cooldown(
 
 @router.callback_query(F.data.startswith("cd:menu:"))
 async def cooldown_menu(callback: CallbackQuery, db: Database) -> None:
-    await _render_cooldown(callback, db, _id_from_callback(callback.data or ""))
+    await _render_cooldown(
+        callback,
+        db,
+        _id_from_callback(callback.data or ""),
+        callback.from_user.id,
+    )
 
 
 @router.callback_query(F.data.startswith("cd:set:"))
@@ -64,7 +72,7 @@ async def cooldown_start(
     callback: CallbackQuery, state: FSMContext, db: Database
 ) -> None:
     account_id = _id_from_callback(callback.data or "")
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, callback.from_user.id)
     settings = await db.get_account_settings(account_id)
     if account is None or settings is None:
         await send_or_edit(callback, account_not_found_text())
@@ -89,9 +97,14 @@ async def cooldown_value(
     state: FSMContext,
     db: Database,
     broadcast: BroadcastService,
+    is_admin: bool = False,
 ) -> None:
     data = await state.get_data()
     account_id = int(data.get("account_id", 0))
+    if await db.get_account(account_id, message.from_user.id) is None:
+        await state.clear()
+        await message.answer(account_not_found_text())
+        return
     parsed = parse_cooldown(message.text or "")
     if parsed is None:
         await message.answer(
@@ -104,9 +117,9 @@ async def cooldown_value(
     await state.clear()
     await message.answer(
         f"✅ КД обновлён: {_format(low, high)}.",
-        reply_markup=main_reply_keyboard(),
+        reply_markup=main_reply_keyboard(is_admin),
     )
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, message.from_user.id)
     if account is not None:
         text = await account_card_text(db, account, broadcast)
         await message.answer(text, reply_markup=account_card_keyboard(account_id))

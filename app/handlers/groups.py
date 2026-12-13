@@ -33,8 +33,13 @@ def _id_from_callback(data: str) -> int:
     return int(data.rsplit(":", 1)[1])
 
 
-async def _render_groups(event: Message | CallbackQuery, db: Database, account_id: int) -> None:
-    account = await db.get_account(account_id)
+async def _render_groups(
+    event: Message | CallbackQuery,
+    db: Database,
+    account_id: int,
+    owner_id: int,
+) -> None:
+    account = await db.get_account(account_id, owner_id)
     if account is None:
         await send_or_edit(event, account_not_found_text())
         return
@@ -54,7 +59,12 @@ async def _render_groups(event: Message | CallbackQuery, db: Database, account_i
 
 @router.callback_query(F.data.startswith("grp:list:"))
 async def groups_list(callback: CallbackQuery, db: Database) -> None:
-    await _render_groups(callback, db, _id_from_callback(callback.data or ""))
+    await _render_groups(
+        callback,
+        db,
+        _id_from_callback(callback.data or ""),
+        callback.from_user.id,
+    )
 
 
 @router.callback_query(F.data.startswith("grp:add:"))
@@ -64,7 +74,7 @@ async def group_add_start(
     db: Database,
 ) -> None:
     account_id = _id_from_callback(callback.data or "")
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, callback.from_user.id)
     if account is None:
         await send_or_edit(callback, account_not_found_text())
         return
@@ -89,10 +99,11 @@ async def group_add_value(
     state: FSMContext,
     db: Database,
     sessions: SessionManager,
+    is_admin: bool = False,
 ) -> None:
     data = await state.get_data()
     account_id = int(data.get("account_id", 0))
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, message.from_user.id)
     if account is None:
         await state.clear()
         await message.answer(account_not_found_text())
@@ -139,16 +150,18 @@ async def group_add_value(
     extra = "\nАккаунт вступил в группу." if resolved.joined else ""
     await message.answer(
         f"✅ Группа «{escape(short(resolved.title, 100))}» добавлена.{extra}",
-        reply_markup=main_reply_keyboard(),
+        reply_markup=main_reply_keyboard(is_admin),
     )
-    await _render_groups(message, db, account_id)
+    await _render_groups(message, db, account_id, message.from_user.id)
 
 
 @router.callback_query(F.data.startswith("grp:del:"))
 async def group_delete_ask(callback: CallbackQuery, db: Database) -> None:
     group_id = _id_from_callback(callback.data or "")
     group = await db.get_group(group_id)
-    if group is None:
+    if group is None or await db.get_account(
+        int(group["account_id"]), callback.from_user.id
+    ) is None:
         await send_or_edit(callback, "Группа не найдена.")
         return
     await send_or_edit(
@@ -162,9 +175,11 @@ async def group_delete_ask(callback: CallbackQuery, db: Database) -> None:
 async def group_delete_confirm(callback: CallbackQuery, db: Database) -> None:
     group_id = _id_from_callback(callback.data or "")
     group = await db.get_group(group_id)
-    if group is None:
+    if group is None or await db.get_account(
+        int(group["account_id"]), callback.from_user.id
+    ) is None:
         await send_or_edit(callback, "Группа не найдена.")
         return
     account_id = int(group["account_id"])
     await db.delete_group(group_id)
-    await _render_groups(callback, db, account_id)
+    await _render_groups(callback, db, account_id, callback.from_user.id)

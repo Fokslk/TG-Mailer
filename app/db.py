@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
 import aiosqlite
 
-from app.utils.time import to_iso, utc_now
+from app.utils.time import from_iso, to_iso, utc_now
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    subscription_until TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL DEFAULT 0,
     phone TEXT NOT NULL,
     session_name TEXT NOT NULL UNIQUE,
     tg_user_id INTEGER,
@@ -68,6 +79,15 @@ CREATE TABLE IF NOT EXISTS broadcast_logs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    charge_id TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL,
+    days INTEGER NOT NULL,
+    stars INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bot_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -95,6 +115,7 @@ class Database:
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.execute("PRAGMA busy_timeout=5000")
         await self._conn.executescript(SCHEMA)
+        await self._migrate()
         await self._conn.execute(
             "INSERT OR IGNORE INTO bot_settings(key, value) VALUES (?, ?)",
             ("timezone", self.default_timezone),
@@ -108,6 +129,20 @@ class Database:
             ("default_cooldown_max", "90"),
         )
         await self._conn.commit()
+
+    async def _migrate(self) -> None:
+        cursor = await self.conn.execute("PRAGMA table_info(accounts)")
+        rows = await cursor.fetchall()
+        await cursor.close()
+        columns = {str(row["name"]) for row in rows}
+        if "owner_id" not in columns:
+            await self.conn.execute(
+                "ALTER TABLE accounts ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0"
+            )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_id)"
+        )
+        await self.conn.commit()
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -132,7 +167,6 @@ class Database:
         await self.conn.execute(sql, tuple(params))
         await self.conn.commit()
 
-
     async def get_setting(self, key: str, default: str = "") -> str:
         row = await self._fetchone("SELECT value FROM bot_settings WHERE key = ?", (key,))
         return str(row["value"]) if row is not None else default
@@ -152,9 +186,130 @@ class Database:
         high = int(await self.get_setting("default_cooldown_max", "90"))
         return min(low, high), max(low, high)
 
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None,
+        first_name: str | None,
+    ) -> None:
+        now = to_iso(utc_now())
+        await self._execute(
+            "INSERT INTO users(user_id, username, first_name, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "username = excluded.username, first_name = excluded.first_name, "
+            "updated_at = excluded.updated_at",
+            (user_id, username, first_name, now, now),
+        )
+
+    async def get_user(self, user_id: int) -> aiosqlite.Row | None:
+        return await self._fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
+
+    async def get_user_by_username(self, username: str) -> aiosqlite.Row | None:
+        return await self._fetchone(
+            "SELECT * FROM users WHERE LOWER(username) = LOWER(?)",
+            (username.lstrip("@"),),
+        )
+
+    async def find_user(self, identifier: str) -> aiosqlite.Row | None:
+        value = identifier.strip()
+        if not value:
+            return None
+        if value.isdigit():
+            return await self.get_user(int(value))
+        return await self.get_user_by_username(value)
+
+    async def ensure_user(self, user_id: int) -> aiosqlite.Row:
+        user = await self.get_user(user_id)
+        if user is None:
+            now = to_iso(utc_now())
+            await self._execute(
+                "INSERT INTO users(user_id, created_at, updated_at) VALUES (?, ?, ?)",
+                (user_id, now, now),
+            )
+            user = await self.get_user(user_id)
+        if user is None:
+            raise RuntimeError("Не удалось создать пользователя.")
+        return user
+
+    async def get_users(self, limit: int = 50) -> list[aiosqlite.Row]:
+        return await self._fetchall(
+            "SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,)
+        )
+
+    async def count_users(self) -> int:
+        row = await self._fetchone("SELECT COUNT(*) AS c FROM users")
+        return int(row["c"]) if row is not None else 0
+
+    async def count_active_users(self, now_iso: str) -> int:
+        row = await self._fetchone(
+            "SELECT COUNT(*) AS c FROM users "
+            "WHERE subscription_until IS NOT NULL AND subscription_until > ?",
+            (now_iso,),
+        )
+        return int(row["c"]) if row is not None else 0
+
+    async def add_subscription_days(self, user_id: int, days: int) -> str:
+        now = utc_now()
+        await self.ensure_user(user_id)
+        user = await self.get_user(user_id)
+        base = now
+        raw = user["subscription_until"] if user is not None else None
+        if raw:
+            current = from_iso(str(raw))
+            if current > base:
+                base = current
+        until = to_iso(base + timedelta(days=days))
+        await self._execute(
+            "UPDATE users SET subscription_until = ?, updated_at = ? WHERE user_id = ?",
+            (until, to_iso(now), user_id),
+        )
+        return until
+
+    async def apply_payment(
+        self,
+        charge_id: str,
+        user_id: int,
+        days: int,
+        stars: int,
+    ) -> bool:
+        now = utc_now()
+        now_iso = to_iso(now)
+        await self.ensure_user(user_id)
+        user = await self.get_user(user_id)
+        try:
+            await self.conn.execute(
+                "INSERT INTO payments(charge_id, user_id, days, stars, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (charge_id, user_id, days, stars, now_iso),
+            )
+        except sqlite3.IntegrityError:
+            await self.conn.rollback()
+            return False
+        base = now
+        raw = user["subscription_until"] if user is not None else None
+        if raw:
+            current = from_iso(str(raw))
+            if current > base:
+                base = current
+        until = to_iso(base + timedelta(days=days))
+        await self.conn.execute(
+            "UPDATE users SET subscription_until = ?, updated_at = ? WHERE user_id = ?",
+            (until, now_iso, user_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def claim_orphan_accounts(self, owner_id: int) -> int:
+        cursor = await self.conn.execute(
+            "UPDATE accounts SET owner_id = ? WHERE owner_id = 0", (owner_id,)
+        )
+        await self.conn.commit()
+        return cursor.rowcount
 
     async def add_account(
         self,
+        owner_id: int,
         phone: str,
         session_name: str,
         tg_user_id: int | None,
@@ -164,9 +319,9 @@ class Database:
         cooldown_min, cooldown_max = await self.get_default_cooldown()
         now = to_iso(utc_now())
         cursor = await self.conn.execute(
-            "INSERT INTO accounts(phone, session_name, tg_user_id, username, first_name, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 'active', ?)",
-            (phone, session_name, tg_user_id, username, first_name, now),
+            "INSERT INTO accounts(owner_id, phone, session_name, tg_user_id, username, first_name, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
+            (owner_id, phone, session_name, tg_user_id, username, first_name, now),
         )
         account_id = int(cursor.lastrowid)
         await self.conn.execute(
@@ -177,17 +332,36 @@ class Database:
         await self.conn.commit()
         return account_id
 
-    async def get_accounts(self) -> list[aiosqlite.Row]:
+    async def get_accounts(self, owner_id: int) -> list[aiosqlite.Row]:
+        return await self._fetchall(
+            "SELECT * FROM accounts WHERE owner_id = ? ORDER BY id", (owner_id,)
+        )
+
+    async def get_all_accounts(self) -> list[aiosqlite.Row]:
         return await self._fetchall("SELECT * FROM accounts ORDER BY id")
 
-    async def get_account(self, account_id: int) -> aiosqlite.Row | None:
-        return await self._fetchone("SELECT * FROM accounts WHERE id = ?", (account_id,))
+    async def get_account(
+        self, account_id: int, owner_id: int | None = None
+    ) -> aiosqlite.Row | None:
+        if owner_id is None:
+            return await self._fetchone(
+                "SELECT * FROM accounts WHERE id = ?", (account_id,)
+            )
+        return await self._fetchone(
+            "SELECT * FROM accounts WHERE id = ? AND owner_id = ?",
+            (account_id, owner_id),
+        )
 
-    async def get_account_number(self, account_id: int) -> int:
+    async def get_account_number(self, account_id: int, owner_id: int) -> int:
         row = await self._fetchone(
-            "SELECT COUNT(*) AS n FROM accounts WHERE id <= ?", (account_id,)
+            "SELECT COUNT(*) AS n FROM accounts WHERE owner_id = ? AND id <= ?",
+            (owner_id, account_id),
         )
         return int(row["n"]) if row is not None else 0
+
+    async def count_accounts(self) -> int:
+        row = await self._fetchone("SELECT COUNT(*) AS c FROM accounts")
+        return int(row["c"]) if row is not None else 0
 
     async def update_account_status(self, account_id: int, status: str) -> None:
         await self._execute("UPDATE accounts SET status = ? WHERE id = ?", (status, account_id))
@@ -204,9 +378,11 @@ class Database:
             (tg_user_id, username, first_name, account_id),
         )
 
-    async def delete_account(self, account_id: int) -> None:
-        await self._execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-
+    async def delete_account(self, account_id: int, owner_id: int) -> None:
+        await self._execute(
+            "DELETE FROM accounts WHERE id = ? AND owner_id = ?",
+            (account_id, owner_id),
+        )
 
     async def add_group(
         self,
@@ -242,7 +418,6 @@ class Database:
         )
         return int(row["c"]) if row else 0
 
-
     async def add_template(self, account_id: int, text: str) -> int:
         cursor = await self.conn.execute(
             "INSERT INTO templates(account_id, text, created_at) VALUES (?, ?, ?)",
@@ -271,7 +446,6 @@ class Database:
         )
         return int(row["c"]) if row else 0
 
-
     async def get_account_settings(self, account_id: int) -> aiosqlite.Row | None:
         return await self._fetchone(
             "SELECT * FROM account_settings WHERE account_id = ?", (account_id,)
@@ -283,7 +457,6 @@ class Database:
             "WHERE account_id = ?",
             (min(low, high), max(low, high), to_iso(utc_now()), account_id),
         )
-
 
     async def create_broadcast(self, account_id: int, total: int) -> int:
         cursor = await self.conn.execute(
@@ -350,7 +523,6 @@ class Database:
         if row is None:
             return 0, 0, 0
         return int(row["runs"]), int(row["sent"]), int(row["failed"])
-
 
     async def is_group_duplicate(self, account_id: int, chat_id: int) -> bool:
         row = await self._fetchone(

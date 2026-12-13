@@ -28,8 +28,9 @@ async def _render_account(
     db: Database,
     broadcast: BroadcastService,
     account_id: int,
+    owner_id: int,
 ) -> None:
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, owner_id)
     if account is None:
         await send_or_edit(event, account_not_found_text())
         return
@@ -44,10 +45,13 @@ async def broadcast_start(
     broadcast: BroadcastService,
 ) -> None:
     account_id = _id_from_callback(callback.data or "")
+    if await db.get_account(account_id, callback.from_user.id) is None:
+        await callback.answer("Аккаунт не найден.", show_alert=True)
+        return
     ok, message = await broadcast.start(account_id)
     await callback.answer(message, show_alert=not ok)
     if ok:
-        await _render_account(callback, db, broadcast, account_id)
+        await _render_account(callback, db, broadcast, account_id, callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("bc:stop:"))
@@ -57,18 +61,21 @@ async def broadcast_stop(
     broadcast: BroadcastService,
 ) -> None:
     account_id = _id_from_callback(callback.data or "")
+    if await db.get_account(account_id, callback.from_user.id) is None:
+        await callback.answer("Аккаунт не найден.", show_alert=True)
+        return
     stopped = await broadcast.stop(account_id)
     await callback.answer(
         "Рассылка остановлена." if stopped else "Рассылка уже не идёт.",
         show_alert=not stopped,
     )
-    await _render_account(callback, db, broadcast, account_id)
+    await _render_account(callback, db, broadcast, account_id, callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("bc:stats:"))
 async def broadcast_stats(callback: CallbackQuery, db: Database) -> None:
     account_id = _id_from_callback(callback.data or "")
-    account = await db.get_account(account_id)
+    account = await db.get_account(account_id, callback.from_user.id)
     if account is None:
         await send_or_edit(callback, account_not_found_text())
         return

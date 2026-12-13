@@ -5,6 +5,7 @@ from typing import Iterable
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
+from app.services.access import SUBSCRIPTION_PACKAGES, package_label, package_price
 from app.utils.text import short
 
 TIMEZONES = [
@@ -18,12 +19,18 @@ TIMEZONES = [
 ]
 
 
-def main_reply_keyboard() -> ReplyKeyboardMarkup:
+def main_reply_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     builder = ReplyKeyboardBuilder()
     builder.button(text="👤 Аккаунты")
-    builder.button(text="⚙️ Настройки")
+    builder.button(text="💫 Подписка")
+    if is_admin:
+        builder.button(text="⚙️ Настройки")
+        builder.button(text="🛠 Админка")
     builder.button(text="ℹ️ Помощь")
-    builder.adjust(2, 1)
+    if is_admin:
+        builder.adjust(2, 2, 1)
+    else:
+        builder.adjust(2, 1)
     return builder.as_markup(resize_keyboard=True)
 
 
@@ -51,10 +58,45 @@ def code_keypad() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def main_inline_keyboard() -> InlineKeyboardMarkup:
+def main_inline_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="👤 Аккаунты", callback_data="acc:list")
-    builder.button(text="⚙️ Настройки", callback_data="set:menu")
+    builder.button(text="💫 Подписка", callback_data="pay:menu")
+    if is_admin:
+        builder.button(text="⚙️ Настройки", callback_data="set:menu")
+        builder.button(text="🛠 Админка", callback_data="adm:menu")
+        builder.adjust(2, 2)
+    else:
+        builder.adjust(2)
+    return builder.as_markup()
+
+
+def payment_keyboard(show_back: bool = False) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for days in SUBSCRIPTION_PACKAGES:
+        builder.button(
+            text=f"{package_label(days)} — {package_price(days)} ⭐",
+            callback_data=f"pay:buy:{days}",
+        )
+    if show_back:
+        builder.button(text="⬅️ Главное меню", callback_data="back:main")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def admin_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ Выдать дни", callback_data="adm:grant")
+    builder.button(text="👥 Пользователи", callback_data="adm:users")
+    builder.button(text="⬅️ Главное меню", callback_data="back:main")
+    builder.adjust(2, 1)
+    return builder.as_markup()
+
+
+def admin_users_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ Выдать дни", callback_data="adm:grant")
+    builder.button(text="⬅️ Назад", callback_data="adm:menu")
     builder.adjust(2)
     return builder.as_markup()
 

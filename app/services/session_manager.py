@@ -92,7 +92,7 @@ class SessionManager:
                 raise RuntimeError(f"Не удалось подключить аккаунт: {exc}") from exc
 
     async def connect_all(self) -> None:
-        accounts = await self.db.get_accounts()
+        accounts = await self.db.get_all_accounts()
         for account in accounts:
             try:
                 await self.get_client(account)

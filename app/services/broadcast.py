@@ -10,9 +10,9 @@ from aiogram import Bot
 from telethon import TelegramClient, errors
 from telethon.tl.types import InputPeerChannel, InputPeerChat
 
-from app.config import Settings
 from app.db import Database
-from app.services.notify import notify_admins
+from app.services.access import subscription_active
+from app.services.notify import notify_user
 from app.services.session_manager import SessionManager
 from app.services.telegram_utils import describe_telegram_error
 from app.utils.text import escape
@@ -30,12 +30,12 @@ class BroadcastService:
         db: Database,
         sessions: SessionManager,
         bot: Bot,
-        settings: Settings,
+        admin_ids: tuple[int, ...] = (),
     ) -> None:
         self.db = db
         self.sessions = sessions
         self.bot = bot
-        self.settings = settings
+        self.admin_ids = set(admin_ids)
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._locks: dict[int, asyncio.Lock] = {}
 
@@ -53,6 +53,15 @@ class BroadcastService:
     def running_accounts(self) -> list[int]:
         return [account_id for account_id in self._tasks if self.is_running(account_id)]
 
+    async def _subscription_expired(self, owner_id: int) -> bool:
+        if owner_id in self.admin_ids:
+            return False
+        user = await self.db.get_user(owner_id)
+        until = None
+        if user is not None and user["subscription_until"]:
+            until = str(user["subscription_until"])
+        return not subscription_active(until)
+
     async def start(self, account_id: int) -> tuple[bool, str]:
         async with self._lock(account_id):
             if self.is_running(account_id):
@@ -61,6 +70,8 @@ class BroadcastService:
             account = await self.db.get_account(account_id)
             if account is None:
                 return False, "Аккаунт не найден."
+            if await self._subscription_expired(int(account["owner_id"])):
+                return False, "Подписка не активна. Оплатите доступ и попробуйте снова."
             if account["status"] != "active":
                 return False, "Аккаунт не активен. Удалите его и добавьте заново."
 
@@ -113,6 +124,7 @@ class BroadcastService:
 
     async def _run(self, account: Any, client: TelegramClient) -> None:
         account_id = int(account["id"])
+        owner_id = int(account["owner_id"])
         name = escape(account["first_name"] or account["username"] or account["phone"])
         total_sent = 0
         total_failed = 0
@@ -121,10 +133,11 @@ class BroadcastService:
         current_sent = 0
         current_failed = 0
         status = "stopped"
+        expired = False
 
-        await notify_admins(
+        await notify_user(
             self.bot,
-            self.settings.admin_ids,
+            owner_id,
             f"▶️ <b>Рассылка запущена</b>\n"
             f"Аккаунт: {name}\n"
             "Сообщения идут по кругу с паузой КД. Остановить — кнопка «Остановить».",
@@ -132,13 +145,16 @@ class BroadcastService:
 
         try:
             while True:
+                if await self._subscription_expired(owner_id):
+                    expired = True
+                    return
                 groups = list(await self.db.get_groups(account_id))
                 templates = list(await self.db.get_templates(account_id))
                 account_settings = await self.db.get_account_settings(account_id)
                 if not groups or not templates or account_settings is None:
-                    await notify_admins(
+                    await notify_user(
                         self.bot,
-                        self.settings.admin_ids,
+                        owner_id,
                         "⏹ <b>Рассылка остановлена</b>\n"
                         f"Аккаунт: {name}\n"
                         "У аккаунта не осталось групп или шаблонов.",
@@ -153,7 +169,7 @@ class BroadcastService:
 
                 for group in groups:
                     text = str(random.choice(templates)["text"])
-                    ok, error = await self._send_one(client, group, text)
+                    ok, error = await self._send_one(client, group, text, owner_id)
                     if ok:
                         current_sent += 1
                         total_sent += 1
@@ -213,21 +229,23 @@ class BroadcastService:
                     await self.db.finish_broadcast(
                         current_id, "error", current_sent, current_failed
                     )
-            await notify_admins(
+            await notify_user(
                 self.bot,
-                self.settings.admin_ids,
+                owner_id,
                 f"⚠️ <b>Ошибка рассылки</b>\nАккаунт: {name}\n{escape(exc)}",
             )
         finally:
             if self._tasks.get(account_id) is asyncio.current_task():
                 self._tasks.pop(account_id, None)
-            if status == "stopped":
+            if expired:
+                title = "⏹ <b>Рассылка остановлена: подписка истекла</b>"
+            elif status == "stopped":
                 title = "⏹ <b>Рассылка остановлена</b>"
             else:
                 title = "⚠️ <b>Рассылка остановлена из-за ошибки</b>"
-            await notify_admins(
+            await notify_user(
                 self.bot,
-                self.settings.admin_ids,
+                owner_id,
                 f"{title}\n"
                 f"Аккаунт: {name}\n"
                 f"Кругов: {rounds}\n"
@@ -236,16 +254,20 @@ class BroadcastService:
             )
 
     async def _send_one(
-        self, client: TelegramClient, group: Any, text: str
+        self,
+        client: TelegramClient,
+        group: Any,
+        text: str,
+        owner_id: int,
     ) -> tuple[bool, str | None]:
         try:
             peer = await self._peer(client, group)
             await client.send_message(peer, text)
             return True, None
         except errors.FloodWaitError as exc:
-            await notify_admins(
+            await notify_user(
                 self.bot,
-                self.settings.admin_ids,
+                owner_id,
                 f"⏳ FloodWait: ждём {exc.seconds} сек. "
                 f"(группа «{escape(group['title'])}»)",
             )
